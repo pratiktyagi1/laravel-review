@@ -23,7 +23,6 @@ echo "Script started...\n";
 const BASE_BRANCH_REF = 'origin/main';
 const DEFAULT_OPENAI_MODEL = 'gpt-4.1-mini';
 const OPENAI_API_BASE = 'https://api.openai.com/v1';
-const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models/';
 const GITHUB_API_BASE = 'https://api.github.com';
 const MAX_DIFF_BYTES = 400_000;
 const MAX_AGENTS_BYTES = 50_000;
@@ -42,6 +41,28 @@ You are a strict code reviewer for CI/CD.
 Review ONLY provided git diff.
 Follow AGENTS.md rules if provided.
 
+LINE NUMBERING RULES (CRITICAL):
+- The git diff shows changes with format: @@ -oldLine,oldCount +newLine,newCount @@
+- Lines starting with '+' are NEW lines added in this PR
+- You MUST report the ABSOLUTE line number in the NEW file (the number after '+' in the hunk header)
+- For example, if you see "@@ -45,10 +50,5 @@" and the '+' line is the 3rd line in that hunk, report line 52 (50 + 2)
+- ONLY report issues on lines that start with '+' in the diff
+- If multiple hunks exist, each has its own starting line number - calculate accordingly
+
+Your response MUST be valid JSON with this structure:
+{
+  "summary": {"critical": 0, "high": 0, "medium": 0, "low": 0},
+  "issues": [
+    {
+      "severity": "high|medium|low",
+      "file": "relative/path/to/file.php",
+      "line": 123,
+      "message": "Detailed issue description",
+      "suggestion": "How to fix this"
+    }
+  ],
+  "human_readable": "Markdown summary of findings"
+}
 PROMPT;
 
 main();
@@ -103,29 +124,18 @@ function main(): void
     $prComments = getPRComments($repo, $prNumber, $githubToken);
     $lastSha = getLastReviewedSha($prComments);
     $diff = getGitDiff($currentSha, $lastSha);
-
-
-
-    // $diff = getGitDiff();
-    // echo "See difference" ."\n";
-    // echo $diff."\n";
     [$diffForPrompt, $diffTruncated] = truncateBytes($diff, MAX_DIFF_BYTES);
     $diffIndex = buildDiffIndex($diff);
 
     $agentsRules = readAgentsRules();
 
-    // echo $agentsRules."\n";
 
     $prCommentsInline = fetchInlinePrComments($githubToken, $repo, $prNumber);
     $rejectPrompt = buildRejectPrompt($prCommentsInline);
 
-    // echo $rejectPrompt."\n\n";
 
     $userPrompt = buildUserPrompt($agentsRules, $diffForPrompt, $diffTruncated, $rejectPrompt);
 
-
-    // echo $userPrompt."\n\n";
-    
 
     $openAiRawResponse = callOpenAi($openAiApiKey, $openAiModel, $userPrompt);
     $reviewJsonText = extractOpenAiText($openAiRawResponse);
@@ -173,16 +183,23 @@ function main(): void
         foreach ($review['issues'] as $issue) {
             $file = $issue['file'];
             $line = (int)$issue['line'];
-        
+
+            // Convert line number to position for GitHub API
+            $position = $diffIndex[$file]['lines'][$line] ?? null;
+            if ($position === null) {
+                fwrite(STDERR, "Warning: Could not find position for {$file}:{$line}\n");
+                continue;
+            }
+
             $body = buildInlineCommentBody($issue, $openAiModel);
-        
+
             postInlineComment(
                 $githubToken,
                 $repo,
                 $prNumber,
                 $currentSha,
                 $file,
-                $line,
+                $position,
                 $body
             );
         }
@@ -266,11 +283,11 @@ function ensureBaseBranchFetched(): void
 
 function getGitDiff($currentSha, $lastSha = null): string
 {
-    if ($lastSha) {
-        echo "Incremental diff: $lastSha → $current\n";
-        $cmd = "git diff $lastSha $current";
-        // $result = runCommand("git diff $lastSha $current") ?? '';
-    }else {
+    if ($lastSha && $currentSha) {
+        echo "Incremental diff: $lastSha → $currentSha\n";
+        // Use three-dot notation to show changes introduced since lastSha
+        $cmd = 'git diff --unified=0 ' . escapeshellarg("{$lastSha}...{$currentSha}");
+    } else {
         $cmd = 'git diff --unified=0 ' . escapeshellarg(BASE_BRANCH_REF . '...HEAD');
     }
 
@@ -344,48 +361,54 @@ function buildUserPrompt(string $agentsRules, string $diff, bool $diffTruncated,
 
 function callOpenAi(string $apiKey, string $model, string $userPrompt): string
 {
-    // $url = OPENAI_API_BASE . '/responses';
-    $url = GEMINI_API_BASE . rawurlencode($model) . ':generateContent?key=' . rawurlencode($apiKey);
-
-    $payload = [
-        'system_instruction' => [
-            'parts' => [
-                ['text' => OPENAI_SYSTEM_INSTRUCTION]
-            ],
-        ],
-        'contents' => [
-            [
-                'role' => 'user',
-                'parts' => [
-                    ['text' => $userPrompt]
-                ],
-            ],
-        ],
-        'generationConfig' => [
-            'temperature' => 0.2,
-            'maxOutputTokens' => 8192,
-        ],
-    ];
+    $url = OPENAI_API_BASE . '/responses';
 
     // $payload = [
-    //     "model" => $model,
-    //     "input" => [
-    //         ["role" => "system", "content" => OPENAI_SYSTEM_INSTRUCTION],
-    //         ["role" => "user", "content" => $userPrompt]
-    //     ]
+    //     'model' => $model,
+    //     'input' => [
+    //         [
+    //             'role' => 'system',
+    //             'content' => [
+    //                 [
+    //                     'type' => 'input_text',
+    //                     'text' => OPENAI_SYSTEM_INSTRUCTION,
+    //                 ],
+    //             ],
+    //         ],
+    //         [
+    //             'role' => 'user',
+    //             'content' => [
+    //                 [
+    //                     'type' => 'input_text',
+    //                     'text' => $userPrompt,
+    //                 ],
+    //             ],
+    //         ],
+    //     ],
+    //     'max_output_tokens' => 2048,
     // ];
+
+    $payload = [
+        "model" => $model,
+        "input" => [
+            ["role" => "system", "content" => OPENAI_SYSTEM_INSTRUCTION],
+            ["role" => "user", "content" => $userPrompt]
+        ]
+    ];
 
 
     $json = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     if ($json === false) {
-        $message = "Failed to encode Gemini payload.\n";
+        $message = "Failed to encode OpenAI payload.\n";
         echo $message;
         fwrite(STDERR, $message);
         exit(1);
     }
 
     $resp = httpRequest('POST', $url, [
+        'Authorization: Bearer ' . $apiKey,
         'Content-Type: application/json',
+        'Accept: application/json',
     ], $json);
 
     // echo '<pre/>';print_r($resp);exit;
@@ -413,13 +436,9 @@ function extractOpenAiText(string $openAiResponseJson): string
         exit(1);
     }
 
-    $text = $data['candidate'][0]['content']['parts'][0]['text'] ?? null;
+    $text = $data['output'] ?? null;
     if (!is_string($text) || trim($text) === '') {
-        // $text = extractOpenAiTextFromOutputItems($data);
-        $message = "Gemini response missing text content";
-        echo $message;
-        fwrite(STDERR, $message);
-        exit(1);
+        $text = extractOpenAiTextFromOutputItems($data);
     }
     if (!is_string($text) || trim($text) === '') {
         $text = extractOpenAiTextFromChatChoices($data);
@@ -739,21 +758,23 @@ function validateReviewPayload($review): array
 }
 
 /**
- * @return array<string, array{lines: array<int, bool>, scopes: array<int, string>}>
+ * @return array<string, array{lines: array<int, int>, scopes: array<int, string>, positions: array<int, int>}>
  */
 function buildDiffIndex(string $diff): array
 {
     $index = [];
     $currentFile = null;
     $newLine = 0;
+    $position = 0;
     $scope = '';
 
     foreach (explode("\n", $diff) as $line) {
         if (str_starts_with($line, '+++ b/')) {
             $currentFile = substr($line, 6);
             if (!isset($index[$currentFile])) {
-                $index[$currentFile] = ['lines' => [], 'scopes' => []];
+                $index[$currentFile] = ['lines' => [], 'scopes' => [], 'positions' => []];
             }
+            $position = 0;
             continue;
         }
 
@@ -761,9 +782,10 @@ function buildDiffIndex(string $diff): array
             continue;
         }
 
-        if (preg_match('/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@\s*(.*)$/', $line, $m) === 1) {
-            $newLine = (int) $m[1];
-            $scope = trim((string) ($m[2] ?? ''));
+        if (preg_match('/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@\s*(.*)$/', $line, $m) === 1) {
+            $newLine = (int) $m[2];
+            $scope = trim((string) ($m[3] ?? ''));
+            $position++;
             continue;
         }
 
@@ -773,11 +795,13 @@ function buildDiffIndex(string $diff): array
 
         $prefix = $line[0];
         if ($prefix === '+') {
-            $index[$currentFile]['lines'][$newLine] = true;
+            $index[$currentFile]['lines'][$newLine] = $position;
+            $index[$currentFile]['positions'][$position] = $newLine;
             if ($scope !== '') {
                 $index[$currentFile]['scopes'][$newLine] = $scope;
             }
             $newLine++;
+            $position++;
             continue;
         }
 
@@ -786,6 +810,11 @@ function buildDiffIndex(string $diff): array
                 $index[$currentFile]['scopes'][$newLine] = $scope;
             }
             $newLine++;
+            $position++;
+        }
+
+        if ($prefix === '-') {
+            $position++;
         }
     }
 
@@ -794,7 +823,7 @@ function buildDiffIndex(string $diff): array
 
 /**
  * @param array<string, mixed> $review
- * @param array<string, array{lines: array<int, bool>, scopes: array<int, string>}> $diffIndex
+ * @param array<string, array{lines: array<int, int>, scopes: array<int, string>, positions: array<int, int>}> $diffIndex
  * @return array<string, mixed>
  */
 function enrichIssuesWithScope(array $review, array $diffIndex): array
@@ -822,7 +851,7 @@ function enrichIssuesWithScope(array $review, array $diffIndex): array
 }
 
 /**
- * @param array<string, array{lines: array<int, bool>, scopes: array<int, string>}> $diffIndex
+ * @param array<string, array{lines: array<int, int>, scopes: array<int, string>, positions: array<int, int>}> $diffIndex
  */
 function findNearestScope(array $diffIndex, string $file, int $line): string
 {
@@ -846,7 +875,7 @@ function findNearestScope(array $diffIndex, string $file, int $line): string
 
 /**
  * @param array<string, mixed> $review
- * @param array<string, array{lines: array<int, bool>, scopes: array<int, string>}> $diffIndex
+ * @param array<string, array{lines: array<int, int>, scopes: array<int, string>, positions: array<int, int>}> $diffIndex
  * @return string[]
  */
 function validateIssuesAgainstDiff(array $review, array $diffIndex): array
@@ -1128,7 +1157,7 @@ function postInlineComment(
     int $prNumber,
     string $commitSha,
     string $filePath,
-    int $line,
+    int $position,
     string $body
 ): void {
     $url = GITHUB_API_BASE . "/repos/{$repo}/pulls/{$prNumber}/comments";
@@ -1137,8 +1166,7 @@ function postInlineComment(
         'body' => $body,
         'commit_id' => $commitSha,
         'path' => $filePath,
-        'line' => $line,
-        'side' => 'RIGHT'
+        'position' => $position
     ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
 
     $resp = httpRequest('POST', $url, [
@@ -1191,7 +1219,7 @@ function fetchInlinePrComments(string $githubToken, string $repo, int $prNumber)
     }
 
     $data = json_decode($resp['body'], true);
-    echo '<pre/>';print_r($data);exit;
+    // echo '<pre/>';print_r($data);exit;
 
     foreach($data as $comment) {
         $inlineComments['path'] = $comment['path'];
